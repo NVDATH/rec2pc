@@ -167,18 +167,23 @@ class SnoreMonitorService : Service() {
             val wavData = addWavHeader(pcmData, sampleRate, 1, 16)
 
             updateNotification("กำลังส่งเสียงไปที่ ${cfg.pcIp}...")
-            val success = uploadWavToPc(cfg, wavData)
-            updateNotification(if (success) "ส่งสำเร็จ รอรอบถัดไป" else "ส่งไม่สำเร็จ (เช็ก IP/Wi-Fi)")
+            val result = uploadWavToPc(cfg, wavData)
+            updateNotification(result)
         } catch (e: Exception) {
-            updateNotification("ผิดพลาด: ${e.message}")
+            updateNotification("ผิดพลาด: ${e.javaClass.simpleName}: ${e.message}")
         } finally {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         }
     }
 
-    private fun uploadWavToPc(cfg: AppConfig, wavBytes: ByteArray): Boolean {
+    private fun uploadWavToPc(cfg: AppConfig, wavBytes: ByteArray): String {
         return try {
-            val url = URL("http://${cfg.pcIp}:${cfg.pcPort}/upload")
+            val host = if (cfg.pcIp.contains(":") && !cfg.pcIp.startsWith("[")) {
+                "[${cfg.pcIp}]"
+            } else {
+                cfg.pcIp
+            }
+            val url = URL("http://$host:${cfg.pcPort}/upload")
             val conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
                 connectTimeout = 5000
@@ -190,9 +195,13 @@ class SnoreMonitorService : Service() {
             DataOutputStream(conn.outputStream).use { it.write(wavBytes) }
             val code = conn.responseCode
             conn.disconnect()
-            code == 200
+            if (code == 200) {
+                "ส่งสำเร็จ รอรอบถัดไป"
+            } else {
+                "ไม่สำเร็จ: HTTP $code"
+            }
         } catch (e: Exception) {
-            false
+            "ส่งไม่สำเร็จ: ${e.javaClass.simpleName} - ${e.message}"
         }
     }
 
