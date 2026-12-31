@@ -195,10 +195,14 @@ class SnoreMonitorService : Service() {
                 socket.soTimeout = 1500
                 socket.broadcast = true
                 val msg = "DISCOVER_REC2PC:${cfg.secretKey}".toByteArray(Charsets.UTF_8)
-                // ส่งค้นหาทั้ง IPv6 All-Nodes Multicast และ IPv4 Broadcast
+                // ส่งค้นหาทั้ง IPv6 All-Nodes Multicast ผ่าน wlan0 และ IPv4 Broadcast
                 try {
-                    socket.send(DatagramPacket(msg, msg.size, InetAddress.getByName("ff02::1"), cfg.pcPort))
-                } catch (_: Exception) {}
+                    socket.send(DatagramPacket(msg, msg.size, InetAddress.getByName("ff02::1%wlan0"), cfg.pcPort))
+                } catch (_: Exception) {
+                    try {
+                        socket.send(DatagramPacket(msg, msg.size, InetAddress.getByName("ff02::1"), cfg.pcPort))
+                    } catch (_: Exception) {}
+                }
                 try {
                     socket.send(DatagramPacket(msg, msg.size, InetAddress.getByName("255.255.255.255"), cfg.pcPort))
                 } catch (_: Exception) {}
@@ -208,7 +212,13 @@ class SnoreMonitorService : Service() {
                 socket.receive(reply)
                 val text = String(reply.data, 0, reply.length, Charsets.UTF_8).trim()
                 if (text == "REC2PC_HERE") {
-                    reply.address.hostAddress?.substringBefore("%")
+                    val rawIp = reply.address.hostAddress ?: return null
+                    // หากเป็น Link-Local IPv6 (fe80::) ต้องคง %wlan0 ไว้เพื่อให้ HttpURLConnection เชื่อมต่อได้
+                    if (rawIp.startsWith("fe80:", ignoreCase = true) && !rawIp.contains("%")) {
+                        "$rawIp%wlan0"
+                    } else {
+                        rawIp
+                    }
                 } else null
             }
         } catch (_: Exception) {
