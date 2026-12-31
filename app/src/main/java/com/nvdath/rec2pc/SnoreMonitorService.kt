@@ -14,7 +14,10 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.HttpURLConnection
+import java.net.InetAddress
 import java.net.URL
 import java.util.Calendar
 import java.util.concurrent.atomic.AtomicBoolean
@@ -52,9 +55,9 @@ class SnoreMonitorService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_TEST_NOW -> {
-                startForegroundServiceNotification("กำลังทดสอบอัดเสียง 15 วินาที...")
+                val cfg = ConfigLoader.load(this)
+                startForegroundServiceNotification("กำลังทดสอบอัดเสียง ${cfg.recordSeconds} วินาที...")
                 Thread {
-                    val cfg = ConfigLoader.load(this)
                     recordAndUpload(cfg)
                     if (!isRunning.get()) {
                         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -105,8 +108,13 @@ class SnoreMonitorService : Service() {
             while (isRunning.get()) {
                 val cfg = ConfigLoader.load(this)
                 if (isWithinActiveHours(cfg.startHour, cfg.endHour)) {
-                    recordAndUpload(cfg)
-                    sleepInterruptible(cfg.intervalSeconds * 1000L)
+                    val sleepMins = recordAndUpload(cfg)
+                    if (sleepMins > 0) {
+                        updateNotification("ปิดทีวีแล้ว พักระบบ $sleepMins นาที")
+                        sleepInterruptible(sleepMins * 60_000L)
+                    } else {
+                        sleepInterruptible(cfg.intervalSeconds * 1000L)
+                    }
                 } else {
                     updateNotification("พักการทำงาน (รอถึง ${cfg.startHour}:00 น.)")
                     sleepInterruptible(60_000L) // เช็กเวลาใหม่ทุก 1 นาที
@@ -126,7 +134,7 @@ class SnoreMonitorService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun recordAndUpload(cfg: AppConfig) {
+    private fun recordAndUpload(cfg: AppConfig): Int {
         wakeLock?.acquire((cfg.recordSeconds + 10) * 1000L)
         try {
             updateNotification("กำลังอัดเสียง ${cfg.recordSeconds} วินาที...")
@@ -146,7 +154,7 @@ class SnoreMonitorService : Service() {
 
             if (recorder.state != AudioRecord.STATE_INITIALIZED) {
                 updateNotification("เปิดไมโครโฟนไม่สำเร็จ")
-                return
+                return 0
             }
 
             val pcmStream = ByteArrayOutputStream()
@@ -167,21 +175,60 @@ class SnoreMonitorService : Service() {
             val wavData = addWavHeader(pcmData, sampleRate, 1, 16)
 
             updateNotification("กำลังส่งเสียงไปที่ ${cfg.pcIp}...")
-            val result = uploadWavToPc(cfg, wavData)
-            updateNotification(result)
+            val (msg, sleepMins) = uploadWavToPc(cfg, wavData)
+            updateNotification(msg)
+            return sleepMins
         } catch (e: Exception) {
             updateNotification("ผิดพลาด: ${e.javaClass.simpleName}: ${e.message}")
+            return 0
         } finally {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         }
     }
 
-    private fun uploadWavToPc(cfg: AppConfig, wavBytes: ByteArray): String {
+    @Volatile
+    private var discoveredIp: String? = null
+
+    private fun discoverPcIp(cfg: AppConfig): String? {
         return try {
-            val host = if (cfg.pcIp.contains(":") && !cfg.pcIp.startsWith("[")) {
-                "[${cfg.pcIp}]"
+            DatagramSocket().use { socket ->
+                socket.soTimeout = 1500
+                socket.broadcast = true
+                val msg = "DISCOVER_REC2PC:${cfg.secretKey}".toByteArray(Charsets.UTF_8)
+                // ส่งค้นหาทั้ง IPv6 All-Nodes Multicast และ IPv4 Broadcast
+                try {
+                    socket.send(DatagramPacket(msg, msg.size, InetAddress.getByName("ff02::1"), cfg.pcPort))
+                } catch (_: Exception) {}
+                try {
+                    socket.send(DatagramPacket(msg, msg.size, InetAddress.getByName("255.255.255.255"), cfg.pcPort))
+                } catch (_: Exception) {}
+
+                val buf = ByteArray(128)
+                val reply = DatagramPacket(buf, buf.size)
+                socket.receive(reply)
+                val text = String(reply.data, 0, reply.length, Charsets.UTF_8).trim()
+                if (text == "REC2PC_HERE") {
+                    reply.address.hostAddress?.substringBefore("%")
+                } else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun uploadWavToPc(cfg: AppConfig, wavBytes: ByteArray): Pair<String, Int> {
+        // ค้นหา IP ล่าสุดของ PC อัตโนมัติ (ถ้าหาไม่เจอใช้ค่าที่จำไว้ล่าสุดหรือใน config.json)
+        val freshIp = discoverPcIp(cfg)
+        if (freshIp != null) {
+            discoveredIp = freshIp
+        }
+        val targetIp = discoveredIp ?: cfg.pcIp
+
+        return try {
+            val host = if (targetIp.contains(":") && !targetIp.startsWith("[")) {
+                "[${targetIp}]"
             } else {
-                cfg.pcIp
+                targetIp
             }
             val url = URL("http://$host:${cfg.pcPort}/upload")
             val conn = (url.openConnection() as HttpURLConnection).apply {
@@ -194,14 +241,23 @@ class SnoreMonitorService : Service() {
             }
             DataOutputStream(conn.outputStream).use { it.write(wavBytes) }
             val code = conn.responseCode
+            val body = if (code == 200) {
+                conn.inputStream.bufferedReader().use { it.readText().trim() }
+            } else ""
             conn.disconnect()
+
             if (code == 200) {
-                "ส่งสำเร็จ รอรอบถัดไป"
+                if (body.startsWith("SLEEP:")) {
+                    val mins = body.removePrefix("SLEEP:").toIntOrNull() ?: 360
+                    Pair("ปิดทีวีแล้ว พักระบบ $mins นาที", mins)
+                } else {
+                    Pair("ส่งสำเร็จ รอรอบถัดไป", 0)
+                }
             } else {
-                "ไม่สำเร็จ: HTTP $code"
+                Pair("ไม่สำเร็จ: HTTP $code", 0)
             }
         } catch (e: Exception) {
-            "ส่งไม่สำเร็จ: ${e.javaClass.simpleName} - ${e.message}"
+            Pair("ส่งไม่สำเร็จ: ${e.javaClass.simpleName} - ${e.message}", 0)
         }
     }
 

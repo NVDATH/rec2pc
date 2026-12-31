@@ -83,7 +83,7 @@ fun Rec2PcScreen() {
                 running = true
                 announce(view, "เริ่มระบบเฝ้าฟังเสียงกรนแล้ว")
             } else {
-                announce(view, "กำลังทดสอบอัดเสียง 15 วินาที")
+                announce(view, "กำลังทดสอบอัดเสียง ${config.recordSeconds} วินาที")
             }
         } else {
             permissionLauncher.launch(needed.toTypedArray())
@@ -132,7 +132,7 @@ fun Rec2PcScreen() {
                 .fillMaxWidth()
                 .height(64.dp)
         ) {
-            Text("ทดสอบอัดและส่งทันที (15 วิ)")
+            Text("ทดสอบอัดและส่งทันที (${config.recordSeconds} วิ)")
         }
     }
 }
