@@ -203,9 +203,7 @@ class SnoreMonitorService : Service() {
                         socket.send(DatagramPacket(msg, msg.size, InetAddress.getByName("ff02::1"), cfg.pcPort))
                     } catch (_: Exception) {}
                 }
-                try {
-                    socket.send(DatagramPacket(msg, msg.size, InetAddress.getByName("255.255.255.255"), cfg.pcPort))
-                } catch (_: Exception) {}
+                // ปิดการค้นหาผ่าน IPv4 Broadcast เพื่อบังคับให้ใช้เส้นทาง IPv6 ที่ทะลุข้ามคลื่น Wi-Fi ได้เสมอ
 
                 val buf = ByteArray(128)
                 val reply = DatagramPacket(buf, buf.size)
