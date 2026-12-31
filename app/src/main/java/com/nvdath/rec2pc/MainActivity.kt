@@ -13,6 +13,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -50,17 +51,28 @@ fun Rec2PcScreen() {
         }
     }
 
+    var pendingAction by rememberSaveable { mutableStateOf(SnoreMonitorService.ACTION_START) }
+
+    fun startService(actionType: String) {
+        val intent = Intent(context, SnoreMonitorService::class.java).apply {
+            action = actionType
+        }
+        ContextCompat.startForegroundService(context, intent)
+        if (actionType == SnoreMonitorService.ACTION_START) {
+            running = true
+            announce(view, "เริ่มระบบเฝ้าฟังเสียงกรนแล้ว")
+        } else {
+            announce(view, "กำลังทดสอบอัดเสียง ${config.recordSeconds} วินาที")
+        }
+    }
+
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { perms ->
-        val micGranted = perms[Manifest.permission.RECORD_AUDIO] == true
+        val micGranted = perms[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
         if (micGranted) {
-            val intent = Intent(context, SnoreMonitorService::class.java).apply {
-                action = SnoreMonitorService.ACTION_START
-            }
-            ContextCompat.startForegroundService(context, intent)
-            running = true
-            announce(view, "เริ่มระบบเฝ้าฟังเสียงกรนแล้ว")
+            startService(pendingAction)
         } else {
             announce(view, "กรุณาอนุญาตสิทธิ์การใช้ไมโครโฟน")
         }
@@ -75,17 +87,9 @@ fun Rec2PcScreen() {
             ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED
         }
         if (allGranted) {
-            val intent = Intent(context, SnoreMonitorService::class.java).apply {
-                action = actionType
-            }
-            ContextCompat.startForegroundService(context, intent)
-            if (actionType == SnoreMonitorService.ACTION_START) {
-                running = true
-                announce(view, "เริ่มระบบเฝ้าฟังเสียงกรนแล้ว")
-            } else {
-                announce(view, "กำลังทดสอบอัดเสียง ${config.recordSeconds} วินาที")
-            }
+            startService(actionType)
         } else {
+            pendingAction = actionType
             permissionLauncher.launch(needed.toTypedArray())
         }
     }

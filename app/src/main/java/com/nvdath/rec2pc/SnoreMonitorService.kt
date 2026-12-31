@@ -21,6 +21,7 @@ import java.net.InetAddress
 import java.net.URL
 import java.util.Calendar
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 class SnoreMonitorService : Service() {
 
@@ -30,25 +31,24 @@ class SnoreMonitorService : Service() {
         const val ACTION_STOP = "ACTION_STOP"
         const val ACTION_TEST_NOW = "ACTION_TEST_NOW"
         val isRunning = AtomicBoolean(false)
+        private val generation = AtomicInteger(0)
+        private val micLock = Any()
         var lastStatus: String = "หยุดทำงาน"
     }
 
     private var workerThread: Thread? = null
-    private var wakeLock: PowerManager.WakeLock? = null
-
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
-        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Rec2PC::AudioWakeLock")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
                 isRunning.set(false)
+                generation.incrementAndGet()
                 lastStatus = "หยุดทำงาน"
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
@@ -58,7 +58,13 @@ class SnoreMonitorService : Service() {
                 val cfg = ConfigLoader.load(this)
                 startForegroundServiceNotification("กำลังทดสอบอัดเสียง ${cfg.recordSeconds} วินาที...")
                 Thread {
-                    recordAndUpload(cfg)
+                    val lock = newWakeLock()
+                    lock.acquire(5 * 60_000L)
+                    try {
+                        recordAndUpload(cfg)
+                    } finally {
+                        if (lock.isHeld) lock.release()
+                    }
                     if (!isRunning.get()) {
                         stopForeground(STOP_FOREGROUND_REMOVE)
                         stopSelf()
@@ -103,22 +109,38 @@ class SnoreMonitorService : Service() {
         manager.notify(1, notification)
     }
 
+    private fun newWakeLock(): PowerManager.WakeLock {
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        return pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Rec2PC::AudioWakeLock")
+            .apply { setReferenceCounted(false) }
+    }
+
     private fun startMonitoringLoop() {
+        val myGeneration = generation.incrementAndGet()
         workerThread = Thread {
-            while (isRunning.get()) {
-                val cfg = ConfigLoader.load(this)
-                if (isWithinActiveHours(cfg.startHour, cfg.endHour)) {
-                    val sleepMins = recordAndUpload(cfg)
-                    if (sleepMins > 0) {
-                        updateNotification("ปิดทีวีแล้ว พักระบบ $sleepMins นาที")
-                        sleepInterruptible(sleepMins * 60_000L)
+            val lock = newWakeLock()
+            try {
+                while (isRunning.get() && generation.get() == myGeneration) {
+                    val cfg = ConfigLoader.load(this)
+                    if (isWithinActiveHours(cfg.startHour, cfg.endHour)) {
+                        // ต่ออายุทุกรอบ ถือไว้รวมช่วงพักระหว่างรอบด้วย
+                        lock.acquire(10 * 60_000L)
+                        val sleepMins = recordAndUpload(cfg)
+                        if (sleepMins > 0) {
+                            updateNotification("ปิดทีวีแล้ว พักระบบ $sleepMins นาที")
+                            if (lock.isHeld) lock.release()
+                            sleepInterruptible(sleepMins * 60_000L, myGeneration)
+                        } else {
+                            sleepInterruptible(cfg.intervalSeconds * 1000L, myGeneration)
+                        }
                     } else {
-                        sleepInterruptible(cfg.intervalSeconds * 1000L)
+                        if (lock.isHeld) lock.release()
+                        updateNotification("พักการทำงาน (รอถึง ${cfg.startHour}:00 น.)")
+                        sleepInterruptible(60_000L, myGeneration) // เช็กเวลาใหม่ทุก 1 นาที
                     }
-                } else {
-                    updateNotification("พักการทำงาน (รอถึง ${cfg.startHour}:00 น.)")
-                    sleepInterruptible(60_000L) // เช็กเวลาใหม่ทุก 1 นาที
                 }
+            } finally {
+                if (lock.isHeld) lock.release()
             }
         }.apply { start() }
     }
@@ -134,8 +156,12 @@ class SnoreMonitorService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun recordAndUpload(cfg: AppConfig): Int {
-        wakeLock?.acquire((cfg.recordSeconds + 10) * 1000L)
+    private fun recordAndUpload(cfg: AppConfig): Int =
+        synchronized(micLock) { recordAndUploadLocked(cfg) }
+
+    @SuppressLint("MissingPermission")
+    private fun recordAndUploadLocked(cfg: AppConfig): Int {
+        var activeRecorder: AudioRecord? = null
         try {
             updateNotification("กำลังอัดเสียง ${cfg.recordSeconds} วินาที...")
             val sampleRate = 16000
@@ -151,6 +177,8 @@ class SnoreMonitorService : Service() {
                 audioFormat,
                 bufferSize
             )
+
+            activeRecorder = recorder
 
             if (recorder.state != AudioRecord.STATE_INITIALIZED) {
                 updateNotification("เปิดไมโครโฟนไม่สำเร็จ")
@@ -169,7 +197,6 @@ class SnoreMonitorService : Service() {
                 } else break
             }
             recorder.stop()
-            recorder.release()
 
             val pcmData = pcmStream.toByteArray()
             val wavData = addWavHeader(pcmData, sampleRate, 1, 16)
@@ -182,7 +209,7 @@ class SnoreMonitorService : Service() {
             updateNotification("ผิดพลาด: ${e.javaClass.simpleName}: ${e.message}")
             return 0
         } finally {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
+            activeRecorder?.release()
         }
     }
 
@@ -203,20 +230,18 @@ class SnoreMonitorService : Service() {
                         socket.send(DatagramPacket(msg, msg.size, InetAddress.getByName("ff02::1"), cfg.pcPort))
                     } catch (_: Exception) {}
                 }
-                // ปิดการค้นหาผ่าน IPv4 Broadcast เพื่อบังคับให้ใช้เส้นทาง IPv6 ที่ทะลุข้ามคลื่น Wi-Fi ได้เสมอ
+                try {
+                    socket.send(DatagramPacket(msg, msg.size, InetAddress.getByName("255.255.255.255"), cfg.pcPort))
+                } catch (_: Exception) {}
 
-                val buf = ByteArray(128)
+                val buf = ByteArray(256)
                 val reply = DatagramPacket(buf, buf.size)
                 socket.receive(reply)
                 val text = String(reply.data, 0, reply.length, Charsets.UTF_8).trim()
-                if (text == "REC2PC_HERE") {
-                    val rawIp = reply.address.hostAddress ?: return null
-                    // หากเป็น Link-Local IPv6 (fe80::) ต้องคง %wlan0 ไว้เพื่อให้ HttpURLConnection เชื่อมต่อได้
-                    if (rawIp.startsWith("fe80:", ignoreCase = true) && !rawIp.contains("%")) {
-                        "$rawIp%wlan0"
-                    } else {
-                        rawIp
-                    }
+                if (text.startsWith("REC2PC_HERE|")) {
+                    text.substringAfter("|").trim().takeIf { it.isNotEmpty() }
+                } else if (text == "REC2PC_HERE") {
+                    reply.address.hostAddress
                 } else null
             }
         } catch (_: Exception) {
@@ -307,9 +332,9 @@ class SnoreMonitorService : Service() {
         buf[offset + 1] = ((value.toInt() shr 8) and 0xff).toByte()
     }
 
-    private fun sleepInterruptible(millis: Long) {
+    private fun sleepInterruptible(millis: Long, myGeneration: Int) {
         val end = System.currentTimeMillis() + millis
-        while (isRunning.get() && System.currentTimeMillis() < end) {
+        while (isRunning.get() && generation.get() == myGeneration && System.currentTimeMillis() < end) {
             Thread.sleep(minOf(1000L, end - System.currentTimeMillis()))
         }
     }
