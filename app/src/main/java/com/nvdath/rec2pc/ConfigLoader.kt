@@ -16,7 +16,8 @@ data class AppConfig(
 
 object ConfigLoader {
     fun load(context: Context): AppConfig {
-        val file = File(context.filesDir, "config.json")
+        val baseDir = context.getExternalFilesDir(null) ?: context.filesDir
+        val file = File(baseDir, "config.json")
         if (!file.exists()) {
             val defaultConfig = AppConfig()
             saveDefault(file, defaultConfig)
