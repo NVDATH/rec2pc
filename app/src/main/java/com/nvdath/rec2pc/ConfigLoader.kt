@@ -20,7 +20,7 @@ object ConfigLoader {
         val file = File(baseDir, "config.json")
         if (!file.exists()) {
             val defaultConfig = AppConfig()
-            saveDefault(file, defaultConfig)
+            save(file, defaultConfig)
             return defaultConfig
         }
         return try {
@@ -39,7 +39,12 @@ object ConfigLoader {
         }
     }
 
-    private fun saveDefault(file: File, cfg: AppConfig) {
+    fun update(context: Context, cfg: AppConfig) {
+        val baseDir = context.getExternalFilesDir(null) ?: context.filesDir
+        save(File(baseDir, "config.json"), cfg)
+    }
+
+    private fun save(file: File, cfg: AppConfig) {
         try {
             val json = JSONObject().apply {
                 put("pc_ip", cfg.pcIp)

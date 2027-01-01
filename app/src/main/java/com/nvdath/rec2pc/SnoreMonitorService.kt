@@ -13,7 +13,6 @@ import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import java.io.ByteArrayOutputStream
-import java.io.DataOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
@@ -213,85 +212,96 @@ class SnoreMonitorService : Service() {
         }
     }
 
-    @Volatile
-    private var discoveredIp: String? = null
+    private var failCount = 0
 
-    private fun discoverPcIp(cfg: AppConfig): String? {
-        return try {
+    private fun discoverPcIps(cfg: AppConfig): List<String> {
+        val found = mutableListOf<String>()
+        try {
             DatagramSocket().use { socket ->
                 socket.soTimeout = 1500
                 socket.broadcast = true
                 val msg = "DISCOVER_REC2PC:${cfg.secretKey}".toByteArray(Charsets.UTF_8)
-                // ส่งค้นหาทั้ง IPv6 All-Nodes Multicast ผ่าน wlan0 และ IPv4 Broadcast
-                try {
-                    socket.send(DatagramPacket(msg, msg.size, InetAddress.getByName("ff02::1%wlan0"), cfg.pcPort))
-                } catch (_: Exception) {
+                for (target in listOf("ff02::1%wlan0", "255.255.255.255")) {
                     try {
-                        socket.send(DatagramPacket(msg, msg.size, InetAddress.getByName("ff02::1"), cfg.pcPort))
+                        socket.send(DatagramPacket(msg, msg.size, InetAddress.getByName(target), cfg.pcPort))
                     } catch (_: Exception) {}
                 }
-                try {
-                    socket.send(DatagramPacket(msg, msg.size, InetAddress.getByName("255.255.255.255"), cfg.pcPort))
-                } catch (_: Exception) {}
-
-                val buf = ByteArray(256)
-                val reply = DatagramPacket(buf, buf.size)
+                val reply = DatagramPacket(ByteArray(256), 256)
                 socket.receive(reply)
                 val text = String(reply.data, 0, reply.length, Charsets.UTF_8).trim()
-                if (text.startsWith("REC2PC_HERE|")) {
-                    text.substringAfter("|").trim().takeIf { it.isNotEmpty() }
-                } else if (text == "REC2PC_HERE") {
-                    reply.address.hostAddress
-                } else null
+                if (text.startsWith("REC2PC_HERE")) {
+                    val ipv6 = text.substringAfter("|", "")
+                    if (ipv6.isNotEmpty()) found.add(ipv6)
+                    reply.address.hostAddress?.let { found.add(it) }
+                }
             }
-        } catch (_: Exception) {
-            null
-        }
+        } catch (_: Exception) {}
+        return found
     }
 
     private fun uploadWavToPc(cfg: AppConfig, wavBytes: ByteArray): Pair<String, Int> {
-        // ค้นหา IP ล่าสุดของ PC อัตโนมัติ (ถ้าหาไม่เจอใช้ค่าที่จำไว้ล่าสุดหรือใน config.json)
-        val freshIp = discoverPcIp(cfg)
-        if (freshIp != null) {
-            discoveredIp = freshIp
-        }
-        val targetIp = discoveredIp ?: cfg.pcIp
-
-        return try {
-            val host = if (targetIp.contains(":") && !targetIp.startsWith("[")) {
-                "[${targetIp}]"
-            } else {
-                targetIp
-            }
-            val url = URL("http://$host:${cfg.pcPort}/upload")
-            val conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 5000
-                readTimeout = 10000
-                doOutput = true
-                setRequestProperty("Content-Type", "audio/wav")
-                setRequestProperty("X-Secret-Key", cfg.secretKey)
-            }
-            DataOutputStream(conn.outputStream).use { it.write(wavBytes) }
-            val code = conn.responseCode
-            val body = if (code == 200) {
-                conn.inputStream.bufferedReader().use { it.readText().trim() }
-            } else ""
-            conn.disconnect()
-
-            if (code == 200) {
-                if (body.startsWith("SLEEP:")) {
-                    val mins = body.removePrefix("SLEEP:").toIntOrNull() ?: 360
-                    Pair("ปิดทีวีแล้ว พักระบบ $mins นาที", mins)
-                } else {
-                    Pair("ส่งสำเร็จ รอรอบถัดไป", 0)
+        // ลองทีละที่อยู่ เปลี่ยนไปตัวถัดไปเฉพาะเมื่อต่อไม่ติด จะได้ไม่ส่งเสียงซ้ำ
+        var error = "ไม่พบที่อยู่คอม"
+        for (ip in (discoverPcIps(cfg) + cfg.pcIp).distinct()) {
+            var conn: HttpURLConnection? = null
+            try {
+                val host = if (ip.contains(":") && !ip.startsWith("[")) "[$ip]" else ip
+                conn = URL("http://$host:${cfg.pcPort}/upload").openConnection() as HttpURLConnection
+                conn.requestMethod = "POST"
+                conn.connectTimeout = 5000
+                conn.readTimeout = 20000
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "audio/wav")
+                conn.setRequestProperty("X-Secret-Key", cfg.secretKey)
+                try {
+                    conn.connect()
+                } catch (e: Exception) {
+                    error = e.javaClass.simpleName
+                    continue
                 }
-            } else {
-                Pair("ไม่สำเร็จ: HTTP $code", 0)
+                conn.outputStream.use { it.write(wavBytes) }
+                val code = conn.responseCode
+                if (code != 200) {
+                    error = "HTTP $code"
+                    break
+                }
+                val lines = conn.inputStream.bufferedReader().use { it.readText() }.trim().lines()
+                failCount = 0
+                applyCommands(cfg, lines.drop(1))
+                if (lines[0].startsWith("SLEEP:")) {
+                    val mins = lines[0].removePrefix("SLEEP:").toIntOrNull() ?: 360
+                    return Pair("ปิดทีวีแล้ว พักระบบ $mins นาที", mins)
+                }
+                return Pair(if (isRunning.get()) "ส่งสำเร็จ รอรอบถัดไป" else "หยุดทำงาน", 0)
+            } catch (e: Exception) {
+                error = "${e.javaClass.simpleName} - ${e.message}"
+                break
+            } finally {
+                conn?.disconnect()
             }
-        } catch (e: Exception) {
-            Pair("ส่งไม่สำเร็จ: ${e.javaClass.simpleName} - ${e.message}", 0)
         }
+        failCount++
+        return Pair("ส่งไม่สำเร็จ $failCount รอบติด: $error", 0)
+    }
+
+    private fun applyCommands(cfg: AppConfig, commands: List<String>) {
+        var updated = cfg
+        for (command in commands) {
+            if (command == "STOP") {
+                isRunning.set(false)
+                generation.incrementAndGet()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                continue
+            }
+            val value = command.substringAfter("=", "").toIntOrNull() ?: continue
+            if (command.startsWith("SET:record_seconds=")) {
+                updated = updated.copy(recordSeconds = value.coerceIn(5, 60))
+            } else if (command.startsWith("SET:interval_seconds=")) {
+                updated = updated.copy(intervalSeconds = value.coerceIn(30, 600))
+            }
+        }
+        if (updated != cfg) ConfigLoader.update(this, updated)
     }
 
     private fun addWavHeader(pcm: ByteArray, sampleRate: Int, channels: Int, bitsPerSample: Int): ByteArray {
