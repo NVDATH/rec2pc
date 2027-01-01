@@ -18,9 +18,12 @@ import java.net.DatagramSocket
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.URL
+import java.security.MessageDigest
 import java.util.Calendar
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 
 class SnoreMonitorService : Service() {
 
@@ -32,6 +35,8 @@ class SnoreMonitorService : Service() {
         val isRunning = AtomicBoolean(false)
         private val generation = AtomicInteger(0)
         private val micLock = Any()
+        @Volatile private var recordNow = false
+        @Volatile private var stoppedByUser = false
         var lastStatus: String = "หยุดทำงาน"
     }
 
@@ -44,6 +49,15 @@ class SnoreMonitorService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // Android 14 ขึ้นไปไม่ให้เปิดไมค์จากเบื้องหลัง ถ้าระบบปิดแอปแล้วปลุกกลับมา ให้แจ้งผู้ใช้แทน
+        if (intent == null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            showAlert("Rec2PC หยุดเฝ้าฟังแล้ว", "ระบบปิดแอป กรุณาเปิดแอปแล้วกดเริ่มใหม่")
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        getSystemService(NotificationManager::class.java).cancel(2)
+        stoppedByUser = intent?.action == ACTION_STOP
+        recordNow = false
         when (intent?.action) {
             ACTION_STOP -> {
                 isRunning.set(false)
@@ -97,7 +111,9 @@ class SnoreMonitorService : Service() {
     }
 
     private fun updateNotification(text: String) {
-        lastStatus = text
+        lastStatus = if (stoppedByUser) "หยุดทำงาน" else text
+        // หลังสั่งหยุดแล้ว ไม่โพสต์การแจ้งเตือนกลับขึ้นมาอีก
+        if (stoppedByUser) return
         val manager = getSystemService(NotificationManager::class.java)
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("Rec2PC ตรวจจับเสียงกรน")
@@ -121,7 +137,10 @@ class SnoreMonitorService : Service() {
             try {
                 while (isRunning.get() && generation.get() == myGeneration) {
                     val cfg = ConfigLoader.load(this)
-                    if (isWithinActiveHours(cfg.startHour, cfg.endHour)) {
+                    if (cfg.loadError) {
+                        updateNotification("config.json อ่านไม่ได้ ตรวจรูปแบบไฟล์")
+                        sleepInterruptible(60_000L, myGeneration)
+                    } else if (isWithinActiveHours(cfg.startHour, cfg.endHour)) {
                         // ต่ออายุทุกรอบ ถือไว้รวมช่วงพักระหว่างรอบด้วย
                         lock.acquire(10 * 60_000L)
                         val sleepMins = recordAndUpload(cfg)
@@ -214,13 +233,59 @@ class SnoreMonitorService : Service() {
 
     private var failCount = 0
 
+    @Volatile
+    private var lastHost: String? = null
+
+    private fun hex(bytes: ByteArray) = bytes.joinToString("") { "%02x".format(it.toInt() and 0xff) }
+
+    private fun sign(cfg: AppConfig, text: String): String {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(cfg.secretKey.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+        return hex(mac.doFinal(text.toByteArray(Charsets.UTF_8)))
+    }
+
+    private fun addAuth(conn: HttpURLConnection, cfg: AppConfig, path: String, body: ByteArray) {
+        val time = (System.currentTimeMillis() / 1000).toString()
+        val digest = hex(MessageDigest.getInstance("SHA-256").digest(body))
+        conn.setRequestProperty("X-Time", time)
+        conn.setRequestProperty("X-Auth", sign(cfg, "$path|$time|$digest"))
+    }
+
+    // แจ้งแบบเงียบ ไม่ปลุกคนนอน แต่ค้างให้เห็นตอนเช้า
+    private fun showAlert(title: String, text: String) {
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_notify_error)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(2, notification)
+    }
+
+    private fun pollPc(cfg: AppConfig) {
+        val host = lastHost ?: return
+        var conn: HttpURLConnection? = null
+        try {
+            conn = URL("http://$host:${cfg.pcPort}/poll").openConnection() as HttpURLConnection
+            conn.connectTimeout = 3000
+            conn.readTimeout = 3000
+            addAuth(conn, cfg, "/poll", ByteArray(0))
+            if (conn.responseCode == 200) {
+                applyCommands(cfg, conn.inputStream.bufferedReader().use { it.readText() }.lines())
+            }
+        } catch (_: Exception) {
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
     private fun discoverPcIps(cfg: AppConfig): List<String> {
         val found = mutableListOf<String>()
         try {
             DatagramSocket().use { socket ->
                 socket.soTimeout = 1500
                 socket.broadcast = true
-                val msg = "DISCOVER_REC2PC:${cfg.secretKey}".toByteArray(Charsets.UTF_8)
+                val nonce = java.util.UUID.randomUUID().toString().replace("-", "")
+                val msg = "DISCOVER_REC2PC2:$nonce:${sign(cfg, "D|$nonce")}".toByteArray(Charsets.UTF_8)
                 for (target in listOf("ff02::1%wlan0", "255.255.255.255")) {
                     try {
                         socket.send(DatagramPacket(msg, msg.size, InetAddress.getByName(target), cfg.pcPort))
@@ -229,8 +294,9 @@ class SnoreMonitorService : Service() {
                 val reply = DatagramPacket(ByteArray(256), 256)
                 socket.receive(reply)
                 val text = String(reply.data, 0, reply.length, Charsets.UTF_8).trim()
-                if (text.startsWith("REC2PC_HERE")) {
-                    val ipv6 = text.substringAfter("|", "")
+                val parts = text.split("|")
+                if (parts.size == 3 && parts[0] == "REC2PC_HERE" && parts[2] == sign(cfg, "R|$nonce|${parts[1]}")) {
+                    val ipv6 = parts[1]
                     if (ipv6.isNotEmpty()) found.add(ipv6)
                     reply.address.hostAddress?.let { found.add(it) }
                 }
@@ -252,7 +318,7 @@ class SnoreMonitorService : Service() {
                 conn.readTimeout = 20000
                 conn.doOutput = true
                 conn.setRequestProperty("Content-Type", "audio/wav")
-                conn.setRequestProperty("X-Secret-Key", cfg.secretKey)
+                addAuth(conn, cfg, "/upload", wavBytes)
                 try {
                     conn.connect()
                 } catch (e: Exception) {
@@ -267,6 +333,8 @@ class SnoreMonitorService : Service() {
                 }
                 val lines = conn.inputStream.bufferedReader().use { it.readText() }.trim().lines()
                 failCount = 0
+                getSystemService(NotificationManager::class.java).cancel(2)
+                lastHost = host
                 applyCommands(cfg, lines.drop(1))
                 if (lines[0].startsWith("SLEEP:")) {
                     val mins = lines[0].removePrefix("SLEEP:").toIntOrNull() ?: 360
@@ -281,13 +349,20 @@ class SnoreMonitorService : Service() {
             }
         }
         failCount++
+        if (failCount == 5) showAlert("Rec2PC ส่งไม่ถึงคอม", "พลาดติดกัน 5 รอบ ตรวจคอมและ Wi-Fi")
         return Pair("ส่งไม่สำเร็จ $failCount รอบติด: $error", 0)
     }
 
     private fun applyCommands(cfg: AppConfig, commands: List<String>) {
         var updated = cfg
         for (command in commands) {
+            if (command == "RECORD") {
+                recordNow = true
+                continue
+            }
             if (command == "STOP") {
+                stoppedByUser = true
+                lastStatus = "หยุดทำงาน"
                 isRunning.set(false)
                 generation.incrementAndGet()
                 stopForeground(STOP_FOREGROUND_REMOVE)
@@ -301,7 +376,7 @@ class SnoreMonitorService : Service() {
                 updated = updated.copy(intervalSeconds = value.coerceIn(30, 600))
             }
         }
-        if (updated != cfg) ConfigLoader.update(this, updated)
+        if (updated != cfg && !cfg.loadError) ConfigLoader.update(this, updated)
     }
 
     private fun addWavHeader(pcm: ByteArray, sampleRate: Int, channels: Int, bitsPerSample: Int): ByteArray {
@@ -344,8 +419,14 @@ class SnoreMonitorService : Service() {
 
     private fun sleepInterruptible(millis: Long, myGeneration: Int) {
         val end = System.currentTimeMillis() + millis
+        var ticks = 0
         while (isRunning.get() && generation.get() == myGeneration && System.currentTimeMillis() < end) {
-            Thread.sleep(minOf(1000L, end - System.currentTimeMillis()))
+            Thread.sleep(minOf(1000L, maxOf(0L, end - System.currentTimeMillis())))
+            if (++ticks % 30 == 0) pollPc(ConfigLoader.load(this))
+            if (recordNow && isRunning.get()) {
+                recordNow = false
+                recordAndUpload(ConfigLoader.load(this))
+            }
         }
     }
 

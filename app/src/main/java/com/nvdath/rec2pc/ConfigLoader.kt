@@ -11,7 +11,8 @@ data class AppConfig(
     val startHour: Int = 20,      // เริ่มเฝ้าฟัง 20:00 น.
     val endHour: Int = 6,         // หยุดเฝ้าฟัง 06:00 น.
     val recordSeconds: Int = 15,  // อัดครั้งละ 15 วินาที
-    val intervalSeconds: Int = 60 // พัก 60 วินาทีต่อรอบ
+    val intervalSeconds: Int = 60, // พัก 60 วินาทีต่อรอบ
+    val loadError: Boolean = false // config.json อ่านไม่ได้
 )
 
 object ConfigLoader {
@@ -35,7 +36,7 @@ object ConfigLoader {
                 intervalSeconds = json.optInt("interval_seconds", 60)
             )
         } catch (e: Exception) {
-            AppConfig()
+            AppConfig(loadError = true)
         }
     }
 

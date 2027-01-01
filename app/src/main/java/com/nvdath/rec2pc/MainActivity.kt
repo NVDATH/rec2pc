@@ -41,12 +41,13 @@ fun Rec2PcScreen() {
     val view = LocalView.current
     var running by remember { mutableStateOf(SnoreMonitorService.isRunning.get()) }
     var statusText by remember { mutableStateOf(SnoreMonitorService.lastStatus) }
-    val config = remember { ConfigLoader.load(context) }
+    var config by remember { mutableStateOf(ConfigLoader.load(context)) }
 
     LaunchedEffect(Unit) {
         while (true) {
             running = SnoreMonitorService.isRunning.get()
             statusText = SnoreMonitorService.lastStatus
+            config = ConfigLoader.load(context) // ค่าอาจถูกเปลี่ยนจากคอม
             delay(1000)
         }
     }
@@ -102,7 +103,7 @@ fun Rec2PcScreen() {
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text(
-            text = "สถานะ: $statusText",
+            text = "สถานะ: $statusText" + if (config.loadError) "\nconfig.json อ่านไม่ได้ ตรวจรูปแบบไฟล์" else "",
             style = MaterialTheme.typography.titleMedium
         )
         Text(
